@@ -1,0 +1,15 @@
+random_seed: 42
+window_size: 30
+rul_cap: 125
+batch_size: 64
+dropped_sensors:
+  - s1
+  - s5
+  - s6
+  - s10
+  - s16
+  - s18
+  - s19
+data_dir: data/raw
+checkpoint_dir: checkpoints
+fd_dataset: FD001

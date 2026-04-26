@@ -1,0 +1,10 @@
+data/raw/
+data/processed/
+checkpoints/*.pt
+__pycache__/
+*.pyc
+.env
+.vscode/
+.idea/
+*.egg-info/
+.ipynb_checkpoints/
