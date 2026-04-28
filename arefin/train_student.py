@@ -263,6 +263,7 @@ def run_experiment(
         checkpoint_path=teacher_checkpoint_path,
         device=device,
     )
+    teacher_total_params = sum(p.numel() for p in teacher_model.parameters())
 
     # -----------------------------------------------------------------------
     # Student
@@ -275,7 +276,12 @@ def run_experiment(
     ).to(device)
 
     num_student_params = count_parameters(student_model)
-    tqdm.write(f"  Student params: {num_student_params:,}  |  Arch: {student_arch_config}")
+    compression_pct = (1 - num_student_params / teacher_total_params) * 100
+    tqdm.write(
+        f"  Student params: {num_student_params:,}  "
+        f"({100 - compression_pct:.1f}% of teacher, {compression_pct:.1f}% compression)  "
+        f"|  Arch: {student_arch_config}"
+    )
 
     # -----------------------------------------------------------------------
     # Loss function
@@ -415,6 +421,8 @@ def run_experiment(
         "loss_mode": loss_mode_label,
         "fd_dataset": fd_dataset,
         "num_parameters": num_student_params,
+        "teacher_params": teacher_total_params,
+        "compression_pct": compression_pct,
         "RMSE": final_metrics["RMSE"],
         "MAE": final_metrics["MAE"],
         "R2": final_metrics["R2"],
@@ -471,46 +479,116 @@ def run_all_experiments() -> pd.DataFrame:
             all_results.append(result)
 
     # -----------------------------------------------------------------------
-    # Save CSV
+    # Teacher baseline evaluation
+    # -----------------------------------------------------------------------
+    print("\n  Evaluating teacher baseline ...")
+    _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _config = load_config(CONFIG_PATH)
+    _dropped = _config.get("dropped_sensors", DEFAULT_DROPPED_SENSORS)
+    _window_size = _config.get("window_size", 30)
+    _rul_cap = _config.get("rul_cap", 125)
+    _batch_size = _config.get("batch_size", 64)
+
+    from shared.dataset import CMAPSSDataset, preprocess_cmapss
+    _, _, _test_windows, _test_labels, _ = preprocess_cmapss(
+        data_dir=data_dir,
+        fd_dataset=fd_dataset,
+        dropped_sensors=_dropped,
+        window_size=_window_size,
+        rul_cap=_rul_cap,
+    )
+    from torch.utils.data import DataLoader as _DL
+    _test_loader = _DL(
+        CMAPSSDataset(_test_windows, _test_labels),
+        batch_size=_batch_size,
+        shuffle=False,
+    )
+    _teacher = load_pretrained_teacher(teacher_checkpoint_path, _device)
+    _teacher_params = sum(p.numel() for p in _teacher.parameters())
+    _teacher_metrics = evaluate_model(_teacher, _test_loader, _device)
+
+    teacher_row = {
+        "compression_level": "teacher",
+        "compression_short": "Teacher",
+        "use_rkd": False,
+        "loss_mode": "CNN-LSTM",
+        "fd_dataset": fd_dataset,
+        "num_parameters": _teacher_params,
+        "teacher_params": _teacher_params,
+        "compression_pct": 0.0,
+        "RMSE": _teacher_metrics["RMSE"],
+        "MAE":  _teacher_metrics["MAE"],
+        "R2":   _teacher_metrics["R2"],
+        "NASA": _teacher_metrics["NASA"],
+        "best_epoch": None,
+        "checkpoint_path": teacher_checkpoint_path,
+    }
+
+    # -----------------------------------------------------------------------
+    # Save CSV (teacher row first, then all students)
     # -----------------------------------------------------------------------
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    csv_path = os.path.join(RESULTS_DIR, "results_summary.csv")
-    results_df = pd.DataFrame(all_results)
+    csv_path = os.path.join(RESULTS_DIR, "results_summary_v2.csv")
+    results_df = pd.DataFrame([teacher_row] + all_results)
     results_df.to_csv(csv_path, index=False)
 
     # -----------------------------------------------------------------------
     # Print comparison table
     # -----------------------------------------------------------------------
-    col_w = {"config": 15, "mode": 10, "rmse": 9, "mae": 9, "r2": 9, "nasa": 11, "params": 11}
-    header = (
-        f"  {'Config':<{col_w['config']}} "
-        f"{'Mode':<{col_w['mode']}} "
-        f"{'RMSE':>{col_w['rmse']}} "
-        f"{'MAE':>{col_w['mae']}} "
-        f"{'R2':>{col_w['r2']}} "
-        f"{'NASA':>{col_w['nasa']}} "
-        f"{'Params':>{col_w['params']}}"
-    )
-    total_width = sum(col_w.values()) + len(col_w) + 2
+    cw = {
+        "model":  14,
+        "mode":   10,
+        "params": 10,
+        "compr":  12,
+        "rmse":    8,
+        "mae":     8,
+        "r2":      8,
+        "nasa":   11,
+    }
+    total_width = sum(cw.values()) + len(cw) + 2
+    divider = "=" * total_width
 
-    print("\n" + "=" * total_width)
-    print("  EXPERIMENT COMPARISON SUMMARY")
-    print("=" * total_width)
-    print(header)
-    print("  " + "-" * (total_width - 2))
-
-    for result in all_results:
-        print(
-            f"  {result['compression_short']:<{col_w['config']}} "
-            f"{result['loss_mode']:<{col_w['mode']}} "
-            f"{result['RMSE']:>{col_w['rmse']}.4f} "
-            f"{result['MAE']:>{col_w['mae']}.4f} "
-            f"{result['R2']:>{col_w['r2']}.4f} "
-            f"{result['NASA']:>{col_w['nasa']}.2f} "
-            f"{result['num_parameters']:>{col_w['params']},}"
+    def _row(model, mode, params, compr, rmse, mae, r2, nasa):
+        return (
+            f"  {model:<{cw['model']}} "
+            f"{mode:<{cw['mode']}} "
+            f"{params:>{cw['params']}} "
+            f"{compr:>{cw['compr']}} "
+            f"{rmse:>{cw['rmse']}} "
+            f"{mae:>{cw['mae']}} "
+            f"{r2:>{cw['r2']}} "
+            f"{nasa:>{cw['nasa']}}"
         )
 
-    print("=" * total_width)
+    print("\n" + divider)
+    print("  FINAL RESULTS: TEACHER BASELINE vs ALL 6 STUDENTS")
+    print(divider)
+    print(_row("Model", "Mode", "Params", "Compression", "RMSE", "MAE", "R²", "NASA Score"))
+    print("  " + "-" * (total_width - 2))
+
+    # Teacher row
+    print(_row(
+        "Teacher (CNN-LSTM)", "CNN-LSTM",
+        f"{_teacher_params:,}", "0.0%  (ref)",
+        f"{_teacher_metrics['RMSE']:.4f}",
+        f"{_teacher_metrics['MAE']:.4f}",
+        f"{_teacher_metrics['R2']:.4f}",
+        f"{_teacher_metrics['NASA']:.2f}",
+    ))
+    print("  " + "-" * (total_width - 2))
+
+    # Student rows
+    for r in all_results:
+        model_label = f"Student {r['compression_short']}"
+        compr_label = f"{r['compression_pct']:.1f}%"
+        print(_row(
+            model_label, r["loss_mode"],
+            f"{r['num_parameters']:,}", compr_label,
+            f"{r['RMSE']:.4f}", f"{r['MAE']:.4f}",
+            f"{r['R2']:.4f}", f"{r['NASA']:.2f}",
+        ))
+
+    print(divider)
     print(f"\n  Full results saved to: {csv_path}")
 
     return results_df

@@ -245,25 +245,28 @@ class TransformerStudentRUL(nn.Module):
 # The exact ratio relative to the CNN-LSTM teacher can be measured with
 # count_parameters(); these names are approximate design targets.
 COMPRESSION_CONFIGS: dict[str, dict[str, int]] = {
-    # Closest in capacity to the teacher — matches teacher's d_model=128 but
-    # replaces CNN + LSTM inductive bias with pure attention.
+    # ~50% of teacher parameters (d=72, 2 layers → ~50.8% of teacher).
+    # Two-layer encoder retains enough depth for useful attention hierarchies
+    # while staying at roughly half the teacher's parameter budget.
     "compression_50pct": {
-        "d_model": 128,
-        "num_heads": 4,
-        "num_encoder_layers": 3,
-    },
-    # Middle ground — 64-dimensional attention; good starting point for most
-    # RKD experiments on FD001 and FD003 (single operating condition).
-    "compression_70pct": {
-        "d_model": 64,
+        "d_model": 72,
         "num_heads": 4,
         "num_encoder_layers": 2,
     },
-    # Most aggressive compression — 32-dimensional attention with a single
-    # encoder layer.  Tests whether RKD can compensate for very limited capacity.
+    # ~30% of teacher parameters (d=56, 2 layers → ~31.1% of teacher).
+    # Narrower attention dimension, same depth as the 50pct config; tests
+    # how much compression the RKD loss can absorb before accuracy degrades.
+    "compression_70pct": {
+        "d_model": 56,
+        "num_heads": 4,
+        "num_encoder_layers": 2,
+    },
+    # ~10% of teacher parameters (d=44, 1 layer → ~10.2% of teacher).
+    # Single encoder layer at minimal width; extreme capacity constraint that
+    # isolates whether RKD provides meaningful signal even for tiny students.
     "compression_90pct": {
-        "d_model": 32,
-        "num_heads": 2,
+        "d_model": 44,
+        "num_heads": 4,
         "num_encoder_layers": 1,
     },
 }
@@ -300,3 +303,38 @@ def count_parameters(model: nn.Module) -> int:
         for parameter in model.parameters()
         if parameter.requires_grad
     )
+
+
+# ---------------------------------------------------------------------------
+# Parameter comparison: teacher vs student configs
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import os
+
+    _CHECKPOINT = os.path.join(
+        os.path.dirname(__file__), "..", "checkpoints", "teacher_fd001.pt"
+    )
+
+    # Load teacher — count ALL parameters (frozen after load, so requires_grad=False).
+    from shared.teacher import load_pretrained_teacher
+
+    _device = "cpu"
+    _teacher = load_pretrained_teacher(_CHECKPOINT, _device)
+    _teacher_params = sum(p.numel() for p in _teacher.parameters())
+
+    print(f"Teacher (CNN-LSTM): {_teacher_params:,} parameters")
+    print()
+
+    _ckpt = torch.load(_CHECKPOINT, map_location=_device)
+    _input_dim: int = _ckpt["model_config"]["num_features"]
+
+    _col = 24
+    print(f"{'Config':<{_col}} {'Params':>10}  {'% of teacher':>13}  {'Actual compression':>19}")
+    print("-" * 70)
+    for _name, _kw in COMPRESSION_CONFIGS.items():
+        _student = TransformerStudentRUL(input_dim=_input_dim, **_kw)
+        _n = sum(p.numel() for p in _student.parameters())
+        _pct = _n / _teacher_params * 100
+        _comp = (1 - _n / _teacher_params) * 100
+        print(f"{_name:<{_col}} {_n:>10,}  {_pct:>12.1f}%  {_comp:>18.1f}%")
